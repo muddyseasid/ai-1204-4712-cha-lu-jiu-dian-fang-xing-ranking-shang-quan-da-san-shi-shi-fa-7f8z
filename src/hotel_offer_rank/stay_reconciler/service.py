@@ -60,6 +60,11 @@ class StayReconcilerService:
                     "actual_tier_slots": dict(receipt.actual_tier_slots),
                     "diff": asdict(receipt.diff),
                     "findings": [asdict(f) for f in receipt.findings],
+                    "final_slate_audit": (
+                        asdict(receipt.final_slate_audit)
+                        if receipt.final_slate_audit is not None
+                        else None
+                    ),
                     "metadata": dict(receipt.metadata),
                 },
                 recorded_at=receipt.recorded_at,

@@ -55,16 +55,20 @@ M7 stay_reconciler ──▶ SQLite WAL reconciliation_receipts
 
 - `DiversifiedOffer`：`rank_position`、`mmr_score`、`window_max_similarity`、`diversity_relaxed`
 - `DiversityMetrics`：`distinct_chains`、`distinct_districts`、`chain_coverage_ratio`、`district_entropy`、`max_consecutive_chain`、`relaxed_slots`
+- `SpreadConfig.max_hotel_in_window`（默认 1）：同一物理酒店 `hotel_id` 在滑窗内允许出现的最大房型数，即「单店只留一间、同店多房型不连占」的硬约束；库存稀疏无法满足时与品牌/商圈上限一同进入放宽分支并标记
 
 ### M6 `policy_capper`
 
 - `TravelPolicyRule`：`rule_id`, `rule_type`, `scope_type`, `scope_value`, `action`, `priority`, `cap_override`, `reason`
 - `RuleDecision`：`allowed`, `verdict`, `winning_rule_id`, `winning_priority`, `effective_cap_cny`, `matched_rule_ids`, `advisories`, `boost_applied`
-- `PolicyCappingResult`：`policy_version`, `requested_total_slots`, `target_tier_slots`（严格满足总和守恒）, `actual_tier_slots`, `allocated_slots`, `blocked_decisions`
+- `AllocatedHotelSlot`：在档位与决策之外新增 `spread_relaxed`（滑窗打散放宽展位）与 `single_hotel_relaxed`（单店只留一间放宽展位），放宽展位在最终榜单显式标出
+- `FinalSpreadGuard`：差标补位落定后的最终榜单守卫审计，含 `same_hotel_streak_guarded`、`max_consecutive_hotel`、`single_hotel_relaxed_slots`、`spread_relaxed_slots`、`quota_priority_relaxations`、基于最终榜单重算的 `final_metrics` 与 `relaxation_reasons`
+- `PolicyCappingResult`：`policy_version`, `requested_total_slots`, `target_tier_slots`（严格满足总和守恒）, `actual_tier_slots`, `allocated_slots`, `blocked_decisions`, `final_spread_guard`
 
 ### M7 `stay_reconciler`
 
-- `ReconciliationReceipt`：`receipt_id`, `policy_version`, `rate_revision`, `quota_conserved`, `passed_all_checks`, `findings`, `diff`（与历史回执的版本与上下榜对比）, `digest`（SHA-256 校验摘要）
+- `ReconciliationReceipt`：`receipt_id`, `policy_version`, `rate_revision`, `quota_conserved`, `passed_all_checks`, `findings`, `diff`（与历史回执的版本与上下榜对比）, `digest`（SHA-256 校验摘要）, `final_slate_audit`
+- `FinalSlateAudit`：**按最终榜单结果重算**的商圈熵值 `district_entropy`、品牌覆盖 `chain_coverage_ratio`、商圈/品牌/酒店去重数、同店连排 `max_consecutive_hotel` 与 `same_hotel_streak_guarded`、档位核验 `tier_verified`（实际档位计数与目标配额一致性）及两类放宽展位计数
 
 ## 3. HTTP API 规范
 
@@ -78,10 +82,20 @@ M7 stay_reconciler ──▶ SQLite WAL reconciliation_receipts
 | `POST` | `/api/rank` | 支持单条 `{"request": ...}` 或批量 `{"requests": [...]}` 精排与对账 |
 | `GET` | `/api/reconcile/receipts` | 按时间倒序查询持久化对账回执（支持 `limit` 参数） |
 
-## 4. 退化与异常兜底策略
+## 4. 补位后最终榜单打散与业务取舍
+
+差旅排序先做商圈/品牌打散，再由差标剔除禁订超标房源并补档位配额；差标拦截与提权补位会让同品牌、同商圈、同店房型挤成连排。系统按以下规则收口：
+
+1. **单店只留一间**：M5 滑窗与 M6 配额选房均以 `hotel_id` 去重，同一酒店默认只保留一间，避免单店刷屏并藏掉低价/异店备选。
+2. **补位后再打散**：M6 在档位配额补齐后，对**最终榜单成员**（不增删 offer）执行一次约束感知 MMR 重排，守住同店多房型不得连占前列。
+3. **放宽展位标出**：库存稀疏无法满足滑窗硬上限时放宽约束，对应展位写入 `spread_relaxed` / `single_hotel_relaxed`，并在 `FinalSpreadGuard.relaxation_reasons` 与对账 findings 留痕。
+4. **冲突取舍（业务条件优先）**：当补齐档位配额与守住打散冲突时，**优先保证档位配额守恒**，其次放宽打散/单店约束；此时同店连排降级为 `SAME_HOTEL_STREAK_RELAXED`（WARN，不阻断 `passed_all_checks`），无记录的意外连排才报 `SAME_HOTEL_STREAK_VIOLATION`（ERROR）。
+5. **对账按最终榜单重算**：回执的商圈熵值、品牌覆盖、同店连排与档位核验全部基于最终榜单而非 M5 中间序，并纳入 SHA-256 摘要与 SQLite WAL 持久化。
+
+## 5. 退化与异常兜底策略
 
 1. **非正入住窗**：`check_out <= check_in` 时标记 `valid_stay_window=False`，下游不推荐任何不合法房型并输出可读对账告警。
 2. **未来日志混入**：`booked_at > request_ts` 的订房记录在特征提取前彻底过滤，并计入 `future_records_excluded`。
 3. **全同价零方差**：Welford 标准差 `<= 1e-12` 时返回 `rate_z_score=0.0` 与 `zero_variance_guarded=True`，杜绝除零与 `NaN`。
 4. **OOD 异常报价与未知房型**：在校准层显式标记 `ood_rejected=True` 并移出候选池，确保不进入最终推荐坑位。
-5. **稀疏同集团库存**：滑窗 MMR 在无可选异集团候选时自动放宽窗口硬上限并记录 `diversity_relaxed=True`，避免错误丢弃合法合规房型。
+5. **稀疏同集团/同店库存**：滑窗 MMR 与最终榜单守卫在无可选异集团/异店候选时自动放宽窗口硬上限并记录 `diversity_relaxed` / `spread_relaxed`，避免错误丢弃合法合规房型。

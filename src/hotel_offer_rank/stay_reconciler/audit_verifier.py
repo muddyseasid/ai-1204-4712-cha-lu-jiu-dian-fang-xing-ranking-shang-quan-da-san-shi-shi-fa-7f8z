@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
 from hotel_offer_rank.calibration_head.contracts import CalibrationBatch
 from hotel_offer_rank.core.stay_ledger import ReconciliationRow
+from hotel_offer_rank.district_spread.mmr_shuffler import (
+    compute_slate_metrics,
+    max_consecutive_hotel,
+)
 from hotel_offer_rank.itinerary_norm.contracts import NormalizedItinerary
 from hotel_offer_rank.policy_capper.contracts import PolicyCappingResult
 from hotel_offer_rank.rate_freshness.contracts import RateFreshnessBatch
 from hotel_offer_rank.stay_reconciler.contracts import (
+    FinalSlateAudit,
     ReconciliationDiff,
     ReconciliationFinding,
     ReconciliationReceipt,
@@ -152,6 +158,101 @@ def verify_and_build_receipt(
             )
         )
 
+    # ---- 按最终榜单重算商圈熵值、品牌覆盖、同店连排与档位核验 ----
+    final_cal_offers = [
+        slot.diversified.calibrated for slot in policy_result.allocated_slots
+    ]
+    final_metrics = compute_slate_metrics(final_cal_offers)
+    hotel_streak = max_consecutive_hotel(final_cal_offers)
+    distinct_hotels = len(
+        {
+            slot.diversified.calibrated.scored.candidate.offer.hotel_id
+            for slot in policy_result.allocated_slots
+        }
+    )
+    spread_relaxed = sum(1 for slot in policy_result.allocated_slots if slot.spread_relaxed)
+    single_hotel_relaxed = sum(
+        1 for slot in policy_result.allocated_slots if slot.single_hotel_relaxed
+    )
+
+    # 档位核验：最终榜单实际档位计数需与 M6 上报一致，且不得超出目标配额
+    tier_verified = (
+        policy_result.actual_tier_slots
+        == {
+            tier: sum(
+                1
+                for slot in policy_result.allocated_slots
+                if slot.tier_bucket == tier
+            )
+            for tier in policy_result.target_tier_slots
+        }
+    )
+    for tier, target in policy_result.target_tier_slots.items():
+        actual = policy_result.actual_tier_slots.get(tier, 0)
+        if actual > target:
+            tier_verified = False
+
+    if not tier_verified:
+        findings.append(
+            ReconciliationFinding(
+                code="TIER_QUOTA_MISMATCH",
+                severity="ERROR",
+                message=(
+                    f"Final slate tier counts {policy_result.actual_tier_slots} diverge from "
+                    f"target quotas {policy_result.target_tier_slots}"
+                ),
+            )
+        )
+
+    # 同店连排审计：同店多房型不得连占前列；若为保配额放宽则降级为 WARN 并标出
+    guard = policy_result.final_spread_guard
+    guarded = guard.same_hotel_streak_guarded if guard is not None else hotel_streak <= 1
+    if not guarded and single_hotel_relaxed > 0:
+        findings.append(
+            ReconciliationFinding(
+                code="SAME_HOTEL_STREAK_RELAXED",
+                severity="WARN",
+                message=(
+                    f"同店多房型连占前列（max_consecutive_hotel={hotel_streak}），"
+                    f"为补齐档位配额放宽单店去重 {single_hotel_relaxed} 个展位并已显式标出"
+                ),
+            )
+        )
+    elif not guarded:
+        findings.append(
+            ReconciliationFinding(
+                code="SAME_HOTEL_STREAK_VIOLATION",
+                severity="ERROR",
+                message=f"Final slate has same-hotel consecutive streak {hotel_streak} without a recorded relaxation",
+            )
+        )
+
+    if spread_relaxed > 0:
+        findings.append(
+            ReconciliationFinding(
+                code="SPREAD_WINDOW_RELAXED",
+                severity="INFO",
+                message=f"最终榜单 {spread_relaxed} 个展位放宽滑窗打散上限以守住档位配额，已在榜单标出",
+            )
+        )
+
+    final_slate_audit = FinalSlateAudit(
+        total_slots=len(final_cal_offers),
+        distinct_chains=final_metrics.distinct_chains,
+        distinct_districts=final_metrics.distinct_districts,
+        distinct_hotels=distinct_hotels,
+        chain_coverage_ratio=final_metrics.chain_coverage_ratio,
+        district_entropy=final_metrics.district_entropy,
+        max_consecutive_chain=final_metrics.max_consecutive_chain,
+        max_consecutive_hotel=hotel_streak,
+        same_hotel_streak_guarded=guarded,
+        tier_verified=tier_verified,
+        expected_tier_slots=dict(policy_result.target_tier_slots),
+        actual_tier_slots=dict(policy_result.actual_tier_slots),
+        spread_relaxed_slots=spread_relaxed,
+        single_hotel_relaxed_slots=single_hotel_relaxed,
+    )
+
     if not itinerary.diagnostic.valid_stay_window:
         findings.append(
             ReconciliationFinding(
@@ -192,6 +293,7 @@ def verify_and_build_receipt(
         "stale_dropped_ids": sorted(stale_ids),
         "ood_rejected_ids": sorted(ood_ids),
         "policy_blocked_ids": sorted(blocked_ids),
+        "final_slate_audit": asdict(final_slate_audit),
     }
     digest = compute_reconciliation_digest(digest_body)
     ts = recorded_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -218,6 +320,7 @@ def verify_and_build_receipt(
         allocated_offer_ids=tuple(allocated_ids),
         digest=digest,
         recorded_at=ts,
+        final_slate_audit=final_slate_audit,
         metadata={
             "future_bookings_excluded": itinerary.traveler_profile.future_records_excluded,
             "zero_variance_guarded": freshness_batch.rate_distribution.zero_variance_guarded,

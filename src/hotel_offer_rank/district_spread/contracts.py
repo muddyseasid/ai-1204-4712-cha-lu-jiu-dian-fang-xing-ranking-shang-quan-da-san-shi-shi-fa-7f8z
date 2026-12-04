@@ -13,6 +13,8 @@ class SpreadConfig:
     window_size: int = 4
     max_chain_in_window: int = 2
     max_district_in_window: int = 2
+    # 同一酒店（hotel_id）在滑窗内允许出现的最大房型数；1 表示同店房型不得在窗口内连占
+    max_hotel_in_window: int = 1
     commission_flood_threshold: float = 0.17
     commission_repeat_penalty: float = 0.08
 

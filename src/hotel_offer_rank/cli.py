@@ -148,6 +148,9 @@ def execute_ranking_pipeline(
                 "winning_rule_id": slot.decision.winning_rule_id,
                 "effective_cap_cny": slot.decision.effective_cap_cny,
                 "backfilled": slot.backfilled,
+                # 放宽展位显式标出：滑窗打散放宽 / 单店只留一间放宽
+                "spread_relaxed": slot.spread_relaxed,
+                "single_hotel_relaxed": slot.single_hotel_relaxed,
             }
         )
 
@@ -191,6 +194,11 @@ def execute_ranking_pipeline(
             "target_tier_slots": policy_result.target_tier_slots,
             "actual_tier_slots": policy_result.actual_tier_slots,
             "blocked": [asdict(b) for b in policy_result.blocked_decisions],
+            "final_spread_guard": (
+                asdict(policy_result.final_spread_guard)
+                if policy_result.final_spread_guard is not None
+                else None
+            ),
         },
         "ranked_slate": ranked_slate,
         "reconciliation": StayReconcilerService.receipt_to_dict(receipt),

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from hotel_offer_rank.core.stay_ledger import StayLedger
-from hotel_offer_rank.district_spread.contracts import DistrictSpreadResult
+from hotel_offer_rank.district_spread.contracts import DistrictSpreadResult, SpreadConfig
 from hotel_offer_rank.itinerary_norm.contracts import NormalizedItinerary
 from hotel_offer_rank.policy_capper.cap_arbitrator import (
     apportion_tier_slots_largest_remainder,
@@ -17,6 +17,7 @@ from hotel_offer_rank.policy_capper.contracts import (
     RuleDecision,
     TravelPolicyRule,
 )
+from hotel_offer_rank.policy_capper.final_spread_guard import select_slots_with_guard
 
 DEFAULT_TIER_WEIGHTS: dict[str, float] = {
     "economy": 3.0,
@@ -28,8 +29,13 @@ DEFAULT_TIER_WEIGHTS: dict[str, float] = {
 class PolicyCapperService:
     """Applies corporate travel policy rules and allocates tier recommendation slots."""
 
-    def __init__(self, ledger: StayLedger | None = None) -> None:
+    def __init__(
+        self,
+        ledger: StayLedger | None = None,
+        spread_config: SpreadConfig | None = None,
+    ) -> None:
         self._ledger = ledger
+        self._spread_config = spread_config or SpreadConfig()
 
     def enforce_and_allocate(
         self,
@@ -90,11 +96,12 @@ class PolicyCapperService:
             total_slots=requested_slots,
             tier_weights=resolved_weights,
         )
-        allocated, actual_counts = select_slots_with_tier_quotas(
+        allocated, actual_counts, final_guard = select_slots_with_guard(
             diversified_offers=spread_result.ranked_offers,
             decisions_by_offer=decisions_by_offer,
             target_tier_slots=target_quotas,
             requested_total_slots=requested_slots,
+            config=self._spread_config,
         )
 
         blocked.sort(key=lambda d: d.offer_id)
@@ -107,8 +114,24 @@ class PolicyCapperService:
             allocated_slots=tuple(allocated),
             blocked_decisions=tuple(blocked),
             all_decisions=tuple(all_decisions),
+            final_spread_guard=final_guard,
         )
 
     @staticmethod
     def apportion_slots(total_slots: int, tier_weights: dict[str, float]) -> dict[str, int]:
         return apportion_tier_slots_largest_remainder(total_slots, tier_weights)
+
+    @staticmethod
+    def legacy_select_slots(
+        diversified_offers,
+        decisions_by_offer,
+        target_tier_slots,
+        requested_total_slots,
+    ):
+        """Expose the pre-guard selector for callers that explicitly want the legacy behaviour."""
+        return select_slots_with_tier_quotas(
+            diversified_offers,
+            decisions_by_offer,
+            target_tier_slots,
+            requested_total_slots,
+        )

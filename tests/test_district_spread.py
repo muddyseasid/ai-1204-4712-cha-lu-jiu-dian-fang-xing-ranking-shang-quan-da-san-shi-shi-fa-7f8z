@@ -128,6 +128,37 @@ class TestDistrictSpread(unittest.TestCase):
         res = DistrictSpreadService().spread(batch)
         self.assertEqual([o.calibrated.scored.candidate.offer.offer_id for o in res.ranked_offers], ["VALID"])
 
+    def test_same_hotel_window_cap_separates_same_hotel_room_types(self) -> None:
+        """同店多房型在 max_hotel_in_window=1 时不得在滑窗内连占，被插入异店房型隔开。"""
+        def same_hotel_offer(oid: str, room: str, prob: float) -> CalibratedOffer:
+            raw = RawRoomOffer(
+                offer_id=oid, hotel_id="HTL-SAME", hotel_name="Same Hotel",
+                chain_group="ChainX", district="lujiazui", room_type=room, tier="comfort",
+                nightly_rate=550.0, available_rooms=5,
+                valid_from="2026-05-20", valid_until="2026-05-23",
+                observed_at="2026-05-18T09:28:00Z",
+            )
+            cand = FreshOfferCandidate(raw, 120.0, 0.85, 0.95, 0.0, 0.88, False)
+            scored = ScoredHotelOffer(cand, 0.5, 0.7, 0.8, rrf_score=0.015, raw_booking_logit=1.0)
+            return CalibratedOffer(scored, prob, prob, 1.5, False)
+
+        h1a = same_hotel_offer("H1-A", "standard_queen", 0.90)
+        h1b = same_hotel_offer("H1-B", "business_king", 0.89)
+        other = _cal_offer("H2-A", "ChainY", "zhangjiang", calibrated_prob=0.70)
+        batch = CalibrationBatch(
+            request_id="REQ-SPR-HOTEL",
+            temperature_used=1.5,
+            eligible_offers=(h1a, h1b, other),
+            ood_rejected_offers=(),
+        )
+        cfg = SpreadConfig(window_size=3, max_chain_in_window=2, max_district_in_window=2, max_hotel_in_window=1)
+        res = DistrictSpreadService(cfg).spread(batch)
+        hotels = [o.calibrated.scored.candidate.offer.hotel_id for o in res.ranked_offers]
+        # 同店两间房不得相邻
+        self.assertTrue(all(hotels[i] != hotels[i - 1] for i in range(1, len(hotels))))
+        self.assertEqual(hotels[0], "HTL-SAME")
+        self.assertEqual(hotels, ["HTL-SAME", "HTL-H2-A", "HTL-SAME"])
+
     def test_diversity_metrics_compute_entropy_and_streak(self) -> None:
         batch = CalibrationBatch(
             request_id="REQ-SPR-5",

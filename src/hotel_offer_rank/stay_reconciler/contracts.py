@@ -29,6 +29,26 @@ class ReconciliationDiff:
 
 
 @dataclass(frozen=True)
+class FinalSlateAudit:
+    """Metrics recomputed from the *final* ranking slate (not the intermediate M5 output)."""
+
+    total_slots: int
+    distinct_chains: int
+    distinct_districts: int
+    distinct_hotels: int
+    chain_coverage_ratio: float
+    district_entropy: float
+    max_consecutive_chain: int
+    max_consecutive_hotel: int
+    same_hotel_streak_guarded: bool
+    tier_verified: bool
+    expected_tier_slots: dict[str, int]
+    actual_tier_slots: dict[str, int]
+    spread_relaxed_slots: int
+    single_hotel_relaxed_slots: int
+
+
+@dataclass(frozen=True)
 class ReconciliationReceipt:
     receipt_id: str
     request_id: str
@@ -49,4 +69,5 @@ class ReconciliationReceipt:
     allocated_offer_ids: tuple[str, ...]
     digest: str
     recorded_at: str
+    final_slate_audit: FinalSlateAudit | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
